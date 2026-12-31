@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+#
+# Run Pi in a rootless Podman container.
+#
+# The current directory is the only host directory bind-mounted read-write (at
+# /workspace). Pi's per-project agent state lives in a named Podman volume keyed
+# by the canonical path of the current directory, so different project folders
+# are isolated from each other.
+
+set -euo pipefail
+
+IMAGE="${PICONTAINER_IMAGE:-localhost/picontainer:latest}"
+SSH_DIR="${HOME}/.ssh"
+MODELS_FILE="${HOME}/.pi/agent/models.json"
+USE_SSH=1
+USE_MODELS=1
+MODELS_EXPLICIT=0
+RESET=0
+
+usage() {
+    cat <<'EOF'
+Usage: picontainer [options] [pi-args...]
+       picontainer [options] bash [bash-args...]
+
+Runs Pi (or bash) in a rootless Podman container with read-write access to the
+current directory at /workspace and no other host directories writable.
+
+Options:
+  --no-ssh           Do not mount the host ~/.ssh (read-only).
+  --ssh-dir PATH     Mount PATH read-only instead of ~/.ssh.
+  --no-models        Do not mount the host ~/.pi/agent/models.json (read-only).
+  --models PATH      Mount PATH read-only instead of ~/.pi/agent/models.json.
+  --reset            Delete this directory's persisted Pi volume before running.
+  --ephemeral        Use a throwaway agent volume for this run (no persistence).
+  -h, --help         Show this help.
+
+All other arguments are passed to Pi, except that when the first argument is
+"bash" or "sh", that shell is executed instead. Use "--" to end picontainer
+options explicitly (e.g. "picontainer -- --help" for Pi's help).
+
+Persistence:
+  Each canonical working directory gets its own named volume
+  picontainer-agent-<hash>, containing Pi settings, sessions, and models-store.
+  Re-running picontainer in the same directory reuses it; other directories get
+  separate volumes.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-ssh)
+            USE_SSH=0
+            shift
+            ;;
+        --ssh-dir)
+            [[ $# -ge 2 ]] || { echo "picontainer: --ssh-dir requires a path" >&2; exit 2; }
+            USE_SSH=1
+            SSH_DIR="$2"
+            shift 2
+            ;;
+        --no-models)
+            USE_MODELS=0
+            shift
+            ;;
+        --models)
+            [[ $# -ge 2 ]] || { echo "picontainer: --models requires a path" >&2; exit 2; }
+            USE_MODELS=1
+            MODELS_EXPLICIT=1
+            MODELS_FILE="$2"
+            shift 2
+            ;;
+        --reset)
+            RESET=1
+            shift
+            ;;
+        --ephemeral)
+            USE_EPHEMERAL=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+command -v podman >/dev/null 2>&1 || { echo "picontainer: podman is required" >&2; exit 1; }
+
+if ! podman image exists "$IMAGE"; then
+    echo "picontainer: image '$IMAGE' not found; run build.sh in the picontainer repo first" >&2
+    exit 1
+fi
+
+workspace="$(pwd -P)"
+volume=""
+if [[ "${USE_EPHEMERAL:-0}" == "1" ]]; then
+    volume="picontainer-ephemeral-$$-$RANDOM"
+    podman volume create --label "picontainer.ephemeral=true" "$volume" >/dev/null
+else
+    hash="$(printf '%s' "$workspace" | sha256sum | cut -c1-16)"
+    volume="picontainer-agent-${hash}"
+
+    if podman volume exists "$volume"; then
+        if [[ "$RESET" == "1" ]]; then
+            podman volume rm -f "$volume" >/dev/null
+        else
+            stored="$(podman volume inspect "$volume" --format '{{index .Labels "picontainer.workspace"}}' 2>/dev/null || true)"
+            if [[ -n "$stored" && "$stored" != "$workspace" ]]; then
+                echo "picontainer: volume '$volume' belongs to '$stored', not '$workspace'" >&2
+                exit 1
+            fi
+        fi
+    fi
+
+    if ! podman volume exists "$volume"; then
+        podman volume create \
+            --label "picontainer.workspace=$workspace" \
+            --label "picontainer.schema=1" \
+            "$volume" >/dev/null
+    fi
+fi
+
+run_args=(
+    --rm
+    --interactive
+    --network=host
+    --workdir /workspace
+    --hostname picontainer
+    --security-opt=no-new-privileges
+    --cap-drop=all
+    -e "TERM=${TERM:-xterm-256color}"
+    -e "COLORTERM=${COLORTERM:-truecolor}"
+    -e "LANG=C.UTF-8"
+    -v "$workspace:/workspace:rw"
+    -v "$volume:/root/.pi/agent"
+)
+
+if [[ -t 0 && -t 1 ]]; then
+    run_args+=(-t)
+fi
+
+if [[ "$USE_SSH" == "1" ]]; then
+    if [[ -d "$SSH_DIR" ]]; then
+        run_args+=(-v "$SSH_DIR:/root/.ssh:ro")
+    else
+        echo "picontainer: SSH directory '$SSH_DIR' not found; continuing without it" >&2
+    fi
+fi
+
+if [[ "$USE_MODELS" == "1" ]]; then
+    if [[ -f "$MODELS_FILE" ]]; then
+        run_args+=(-v "$MODELS_FILE:/root/.pi/agent/models.json:ro")
+    elif [[ "$MODELS_EXPLICIT" == "1" ]]; then
+        echo "picontainer: models file '$MODELS_FILE' not found" >&2
+        exit 1
+    else
+        echo "picontainer: models file '$MODELS_FILE' not found; continuing without it" >&2
+    fi
+fi
+
+if [[ $# -gt 0 && ( "$1" == "bash" || "$1" == "sh" ) ]]; then
+    cmd=("$@")
+else
+    cmd=(pi "$@")
+fi
+
+if [[ "${USE_EPHEMERAL:-0}" == "1" ]]; then
+    status=0
+    podman run "${run_args[@]}" "$IMAGE" "${cmd[@]}" || status=$?
+    podman volume rm -f "$volume" >/dev/null 2>&1 || true
+    exit "$status"
+else
+    exec podman run "${run_args[@]}" "$IMAGE" "${cmd[@]}"
+fi
